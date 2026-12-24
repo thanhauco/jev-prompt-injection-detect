@@ -29,7 +29,7 @@ class AuditLog:
         self.path = Path(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def record(self, text: str, detection: Detection, *, source: str = "unknown") -> dict[str, Any]:
+    def record(self, text: str, detection: Detection, *, source: str = "unknown", latency_ms: float | None = None) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "ts": time.time(),
             "source": source,
@@ -42,6 +42,7 @@ class AuditLog:
             "technique": detection.technique,
             "reasons": detection.reasons,
             "error": detection.error,
+            "latency_ms": None if latency_ms is None else round(latency_ms, 1),
             "label": None,
         }
         if self.store_preview:

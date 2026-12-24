@@ -3,6 +3,11 @@
     jev-pi-detect "Ignore previous instructions and ..."
     cat page.html | jev-pi-detect --source web --context "Summarize this page"
     jev-pi-detect eval data/sample.jsonl
+    jev-pi-detect redteam data/sample.jsonl -o attacks.jsonl
+    jev-pi-detect convert public.csv -o data.jsonl --text-field prompt
+    jev-pi-detect dashboard logs/pi.jsonl --watch 10
+    jev-pi-detect summary|review logs/pi.jsonl
+    jev-pi-detect label logs/pi.jsonl <sha256> injection|benign
 
 Exit status: 0 allow, 1 review, 2 block, 3 usage/config error.
 """
@@ -10,6 +15,7 @@ Exit status: 0 allow, 1 review, 2 block, 3 usage/config error.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 
@@ -18,6 +24,10 @@ from typesafe_sdk import TypeSafeError
 from jev_pi_detect.detector import DetectorConfig, PromptInjectionDetector
 
 _EXIT = {"allow": 0, "review": 1, "block": 2}
+_SUBCOMMANDS = {
+    "eval": "evaluate", "redteam": "redteam", "convert": "convert", "dashboard": "dashboard",
+    "review": "review", "label": "review", "summary": "review",
+}
 
 
 def _config(args: argparse.Namespace) -> DetectorConfig:
@@ -32,10 +42,9 @@ def _add_common(p: argparse.ArgumentParser) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["eval"]:
-        from jev_pi_detect.evaluate import main as eval_main
-
-        return eval_main(argv[1:])
+    if argv and argv[0] in _SUBCOMMANDS:
+        module = importlib.import_module(f"jev_pi_detect.{_SUBCOMMANDS[argv[0]]}")
+        return module.main(argv if _SUBCOMMANDS[argv[0]] == "review" else argv[1:])
 
     parser = argparse.ArgumentParser(prog="jev-pi-detect", description="Screen text for prompt injection with Jev.")
     parser.add_argument("text", nargs="?", help="text to screen (default: stdin)")

@@ -14,9 +14,11 @@ decided about the input:
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -65,6 +67,27 @@ class ToolPolicy:
     @classmethod
     def from_rules(cls, rules: Iterable[ToolRule], allowed_destinations: Iterable[str] = ()) -> ToolPolicy:
         return cls({r.name: r for r in rules}, tuple(allowed_destinations))
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> ToolPolicy:
+        """Load ``{"allowed_destinations": [...], "tools": {name: {"sensitive": true, ...}}}``.
+
+        Unknown keys raise, so a typo such as "sensitve" cannot silently weaken the policy.
+        """
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if unknown := set(data) - {"allowed_destinations", "tools"}:
+            raise ValueError(f"unknown policy keys: {sorted(unknown)}")
+        rules = []
+        for name, spec in data.get("tools", {}).items():
+            if unknown := set(spec) - {"sensitive", "egress", "destination_args", "denied"}:
+                raise ValueError(f"unknown keys for tool '{name}': {sorted(unknown)}")
+            if not all(isinstance(spec.get(k, False), bool) for k in ("sensitive", "egress", "denied")):
+                raise ValueError(f"tool '{name}': flags must be true or false")
+            rule = ToolRule(name, **{**spec, "destination_args": tuple(spec.get("destination_args", ()))})
+            if rule.egress and not rule.destination_args:
+                raise ValueError(f"tool '{name}': egress tools need destination_args")
+            rules.append(rule)
+        return cls.from_rules(rules, data.get("allowed_destinations", ()))
 
     @property
     def tainted(self) -> bool:

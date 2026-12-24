@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -67,6 +68,7 @@ class Guard:
     def screen(self, text: str, *, source: str = "unknown", context: str | None = None) -> Screened:
         key = hashlib.sha256(f"{source}\0{context}\0{text}".encode()).hexdigest()
         cached = key in self._cache
+        started = time.perf_counter()
         if cached:
             self._cache.move_to_end(key)
             detection = self._cache[key]
@@ -79,7 +81,7 @@ class Guard:
                     self._cache.popitem(last=False)
 
         if self.audit is not None:
-            self.audit.record(text, detection, source=source)
+            self.audit.record(text, detection, source=source, latency_ms=(time.perf_counter() - started) * 1000)
         if self.policy is not None:
             # Content that reached the model, or only was flagged, is untrusted either way.
             self.policy.mark_untrusted(source, risky=detection.verdict != "allow")
