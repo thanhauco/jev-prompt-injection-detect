@@ -15,6 +15,7 @@ from jev_pi_detect.guard import SYSTEM_PROMPT_SNIPPET, Guard, Screened
 from jev_pi_detect.heuristics import Signal
 from jev_pi_detect.normalize import NormalizedText, normalize
 from jev_pi_detect.policy import PolicyDecision, ToolPolicy, ToolRule
+from jev_pi_detect.quarantine import Extraction, Field, QuarantinedReader, VariableStore, check_call, jev_reader
 
 __all__ = [
     "AsyncPromptInjectionDetector",
@@ -24,18 +25,24 @@ __all__ = [
     "Detection",
     "DetectorConfig",
     "EgressResult",
+    "Extraction",
+    "Field",
     "Finding",
     "Guard",
     "NormalizedText",
     "PolicyDecision",
     "PromptInjectionDetector",
+    "QuarantinedReader",
     "SYSTEM_PROMPT_SNIPPET",
     "Screened",
     "Signal",
     "ToolPolicy",
     "ToolRule",
+    "VariableStore",
     "Verdict",
+    "check_call",
     "detect_offline",
+    "jev_reader",
     "normalize",
     "redact",
     "scan_output",

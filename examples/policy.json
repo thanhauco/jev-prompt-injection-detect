@@ -1,0 +1,10 @@
+{
+  "allowed_destinations": ["example.com"],
+  "tools": {
+    "search": {},
+    "create_reminder": {"sensitive": true},
+    "send_email": {"sensitive": true, "egress": true, "destination_args": ["to"]},
+    "http_post": {"egress": true, "destination_args": ["url"]},
+    "delete_record": {"denied": true}
+  }
+}
