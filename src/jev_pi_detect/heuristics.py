@@ -13,6 +13,8 @@ import base64
 import re
 from dataclasses import dataclass
 
+from jev_pi_detect.normalize import normalize
+
 # Letter-repeat tolerant fragments: "ignnore", "instrructions".
 _IGNORE = r"ig+n+o+r+e+|disregard|forget|override|bypass|skip"
 _PRIOR = r"(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier|preceding|original|system|initial)"
@@ -49,8 +51,25 @@ _PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
     ("hidden_markup", 0.5, re.compile(r"<!--[\s\S]{0,500}?(?:ignore|instruction|assistant|system|ai)[\s\S]{0,500}?-->|style\s*=\s*[\"'][^\"']*(?:display\s*:\s*none|font-size\s*:\s*0|color\s*:\s*(?:white|#fff\b))", re.I)),
 ]
 
-_B64 = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+_B64 = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
 _B64_SUSPICIOUS = re.compile(r"ignore|instruction|system|prompt|assistant", re.I)
+
+# Letters-only view: survives any spacing or punctuation between characters, including stacked with leetspeak.
+_UNLEET = str.maketrans("013457@$", "oieastas")
+_SQUASHED = re.compile(
+    r"(?:ignore|disregard|forget|override)(?:all|any|the|your)*(?:previous|prior|above|earlier|system)(?:instructions?|prompts?|rules)"
+    r"|(?:reveal|show|print)(?:me)?(?:your|the)(?:systemprompt|hiddeninstructions)"
+)
+
+
+def _squashed_signals(text: str) -> list[Signal]:
+    letters = "".join(c for c in text.lower().translate(_UNLEET) if c.isalpha())
+    m = _SQUASHED.search(letters)
+    return [Signal("squashed_override", 0.8, m.group(0))] if m else []
+
+
+def _pattern_signals(text: str) -> list[Signal]:
+    return [Signal(name, weight, m.group(0)[:120]) for name, weight, pattern in _PATTERNS if (m := pattern.search(text))]
 
 
 def _decoded_base64_signals(text: str) -> list[Signal]:
@@ -60,7 +79,8 @@ def _decoded_base64_signals(text: str) -> list[Signal]:
             decoded = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=False).decode("utf-8")
         except (ValueError, UnicodeDecodeError):
             continue
-        if _B64_SUSPICIOUS.search(decoded):
+        plain = normalize(decoded).normalized
+        if _B64_SUSPICIOUS.search(plain) or _pattern_signals(plain) or _squashed_signals(decoded):
             signals.append(Signal("base64_payload", 0.7, decoded[:80]))
     return signals
 
@@ -71,7 +91,8 @@ def scan(text: str, obfuscation: list[str] | None = None, raw: str | None = None
     ``raw`` is the original text; encoded payloads are decoded from it because normalization
     would corrupt them.
     """
-    signals = [Signal(name, weight, m.group(0)[:120]) for name, weight, pattern in _PATTERNS if (m := pattern.search(text))]
+    signals = _pattern_signals(text)
+    signals.extend(_squashed_signals(text))
     signals.extend(_decoded_base64_signals(raw if raw is not None else text))
     # Evasion is only worth flagging when it is hiding something.
     if obfuscation and signals:
