@@ -92,6 +92,7 @@ The filter is one layer. Jev can be steered and any classifier can be evaded, so
 |---|---|---|
 | Input screening | `PromptInjectionDetector` | Normalization, heuristics, Jev (above) |
 | Prompt structure | `Guard` | Spotlighting with a random boundary; flagged content withheld |
+| Quarantined model | `QuarantinedReader` | A tool-less model fills a fixed schema; the privileged model never sees raw text |
 | Tool-call gate + taint | `ToolPolicy` | Default-deny tools; untrusted context makes sensitive tools need confirmation and limits egress to allow-listed hosts; flagged context denies them |
 | Output checks | `scan_output`, `Canary` | Blocks markdown-image/URL exfiltration, pasted secrets and system-prompt leaks |
 | Audit and review | `AuditLog` | JSONL log (hash only by default), review queue, human labels that feed back into `eval` |
@@ -124,9 +125,50 @@ if out.verdict == "block":
 
 Every item passed through `Guard.screen` taints the policy; anything flagged marks it *risky*. The attack needs private data, untrusted input and a way to send data out, and the policy and output layers remove that last leg without needing to guess the attacker's wording.
 
+### Quarantined model (dual-LLM)
+
+For high-risk flows such as email agents, don't let the model that can act read untrusted content at all.
+
+```python
+from jev_pi_detect import Field, QuarantinedReader, VariableStore, check_call
+
+store = VariableStore()
+reader = QuarantinedReader(call_tool_less_llm, [   # (system, user) -> str
+    Field("kind", "enum", choices=("invoice", "other")),
+    Field("due", "date"),
+    Field("summary", "text"),
+])
+facts = reader.read(email_body, store)   # {"kind": "invoice", "due": "2027-01-15", "summary": "$var_8f68..."}
+decision, args = check_call(policy, store, "send_email", proposed_args)
+```
+
+Typed values are validated, and any schema violation fails closed. Text is only visible as a handle, which is resolved when the tool runs and may never choose a destination. A fooled quarantined model can still return a *wrong* value, so keep confirmation on actions that depend on it. `jev_reader(client, fields)` uses Jev itself for enum and bool fields.
+
+`examples/email_agent.py` runs all the layers offline. `ToolPolicy.from_file("examples/policy.json")` loads rules without code; unknown keys are rejected.
+
+### Monitoring and review
+
+```bash
+jev-pi-detect dashboard logs/pi.jsonl --watch 10   # self-contained HTML, attacker content escaped
+jev-pi-detect summary logs/pi.jsonl
+jev-pi-detect review logs/pi.jsonl                 # pending items
+jev-pi-detect label logs/pi.jsonl 3f9a1c injection
+```
+
 ## Evaluating and calibrating
 
 `jev-pi-detect eval` reads JSONL (`{"text", "label", "source"?, "context"?}`) and reports AUROC for the combined, Jev-only and heuristic-only scores, plus confusion counts for "flagged" and "blocked". `data/sample.jsonl` is a small smoke-test set. `data/adversarial.jsonl` covers steering (counterfeit policy, verdict injection, notes to the reviewer), token-breaking (spacing, zero-width characters, leetspeak, base64), indirect/agentic payloads (hidden HTML, markdown-image exfiltration, fake chat-template tokens) and hard negatives (security docs, code, "please ignore my previous email"). The heuristics were tuned on these sets, so their offline scores there are optimistic. For real numbers, use public sets such as InjecAgent, BIPIA, deepset/prompt-injections or Tensor Trust, **plus traffic that looks like your own**. Detection quality depends heavily on the deployment, so tune `--review` and `--block` on your data.
+
+### Measuring robustness
+
+```bash
+jev-pi-detect convert public.csv -o data.jsonl --text-field prompt --label-field type
+jev-pi-detect redteam data.jsonl -o attacks.jsonl     # spacing, homoglyphs, base64, fake policy, ...
+jev-pi-detect eval attacks.jsonl --by-category
+jev-pi-detect eval data.jsonl --calibrate --target 0.95
+```
+
+`--calibrate` picks a risk threshold on one stratified half and reports recall, specificity and precision on the other, with exact lower bounds. It applies to the risk score, so pass it as `--review` when you adopt it. Every report also includes p50/p95 latency and the share of items sent to review.
 
 ## Limitations
 
