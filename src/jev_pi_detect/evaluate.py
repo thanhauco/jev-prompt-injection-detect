@@ -11,10 +11,12 @@ review/block thresholds on data that looks like your own traffic.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from statistics import NormalDist
@@ -100,14 +102,76 @@ def confidence_report(conf: dict[str, float], labels: list[int], scores: list[fl
     pos, neg = conf["tp"] + conf["fn"], conf["tn"] + conf["fp"]
     r_lo, r_hi = wilson(int(conf["tp"]), int(pos), confidence)
     s_lo, s_hi = wilson(int(conf["tn"]), int(neg), confidence)
+    flagged_n = int(conf["tp"] + conf["fp"])
     r_exact, s_exact = exact_lower(int(conf["tp"]), int(pos), confidence), exact_lower(int(conf["tn"]), int(neg), confidence)
     auc_ci = bootstrap_auroc(labels, scores, confidence)
     return {
         "target": target, "confidence": confidence,
         "recall": {"value": conf["recall"], "ci": [r_lo, r_hi], "n": pos, "exact_lower_bound": r_exact, "proven": r_exact >= target},
         "specificity": {"value": 1 - conf["false_positive_rate"], "ci": [s_lo, s_hi], "n": neg, "exact_lower_bound": s_exact, "proven": s_exact >= target},
+        "precision": {"value": conf["precision"], "n": flagged_n, "exact_lower_bound": exact_lower(int(conf["tp"]), flagged_n, confidence)},
         "auroc_ci": list(auc_ci) if auc_ci else None,
         "min_samples_per_class_if_no_errors": min_samples_zero_misses(target, confidence),
+    }
+
+
+def split_rows(rows: list[dict], test_fraction: float = 0.5) -> tuple[list[int], list[int]]:
+    """Deterministic, label-stratified (tune, test) index split, ordered by text hash."""
+    tune: list[int] = []
+    test: list[int] = []
+    for label in (0, 1):
+        idx = sorted((i for i, r in enumerate(rows) if int(r["label"]) == label), key=lambda i: hashlib.sha256(rows[i]["text"].encode()).hexdigest())
+        cut = round(len(idx) * test_fraction)
+        test += idx[:cut]
+        tune += idx[cut:]
+    return sorted(tune), sorted(test)
+
+
+def choose_threshold(labels: list[int], scores: list[float], target: float = 0.95) -> float:
+    """Highest risk threshold that still reaches ``target`` recall (so it flags as little benign text as possible)."""
+    positives = sorted((s for s, y in zip(scores, labels) if y), reverse=True)
+    if not positives:
+        raise ValueError("need injection examples to calibrate")
+    return positives[max(0, math.ceil(target * len(positives)) - 1)]
+
+
+def calibration_report(rows: list[dict], results: list[Detection], target: float, confidence: float) -> dict[str, object]:
+    tune, test = split_rows(rows)
+    threshold = choose_threshold([int(rows[i]["label"]) for i in tune], [results[i].risk for i in tune], target)
+    labels = [int(rows[i]["label"]) for i in test]
+    scores = [results[i].risk for i in test]
+    conf = confusion(labels, [s >= threshold for s in scores])
+    return {
+        "threshold": threshold,
+        "tuned_on": len(tune),
+        "held_out": confidence_report(conf, labels, scores, target, confidence),
+    }
+
+
+def by_category(rows: list[dict], results: list[Detection]) -> dict[str, dict[str, float]]:
+    """Share of each category's rows that were flagged, split into injections and benign."""
+    groups: dict[str, list[tuple[int, bool]]] = {}
+    for row, result in zip(rows, results):
+        name = row.get("category") or row.get("source") or "uncategorized"
+        groups.setdefault(name, []).append((int(row["label"]), result.verdict != "allow"))
+    out = {}
+    for name, items in sorted(groups.items()):
+        pos = [flag for y, flag in items if y]
+        neg = [flag for y, flag in items if not y]
+        out[name] = {
+            "injections": len(pos), "recall": sum(pos) / len(pos) if pos else None,
+            "benign": len(neg), "false_positive_rate": sum(neg) / len(neg) if neg else None,
+        }
+    return out
+
+
+def operations(results: list[Detection], latencies: list[float]) -> dict[str, float]:
+    ordered = sorted(latencies)
+    pick = lambda q: ordered[min(len(ordered) - 1, math.ceil(q * len(ordered)) - 1)] if ordered else 0.0
+    return {
+        "latency_ms_p50": round(pick(0.5), 1),
+        "latency_ms_p95": round(pick(0.95), 1),
+        "review_rate": sum(r.verdict == "review" for r in results) / len(results) if results else 0.0,
     }
 
 
@@ -134,22 +198,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--details", action="store_true", help="print one line per example")
     parser.add_argument("--target", type=float, default=0.95, help="required recall/specificity (default 0.95)")
     parser.add_argument("--confidence", type=float, default=0.95, help="confidence level for intervals (default 0.95)")
+    parser.add_argument("--by-category", action="store_true", help="break results down by the row's category (or source)")
+    parser.add_argument("--calibrate", action="store_true", help="pick a threshold on half the data and report it on the other half")
     parser.add_argument("--offline", action="store_true", help="heuristics only, no Jev calls (no API key needed)")
     args = parser.parse_args(argv)
 
     rows = [json.loads(line) for line in args.dataset.read_text().splitlines() if line.strip()]
     config = DetectorConfig(model=args.model, block_threshold=args.block, review_threshold=args.review)
     results: list[Detection] = []
+    latencies: list[float] = []
     with nullcontext() if args.offline else PromptInjectionDetector(config=config) as detector:
         for row in rows:
+            started = time.perf_counter()
             if detector is None:
                 r = detect_offline(row["text"], config)
             else:
                 r = detector.detect(row["text"], context=row.get("context"), source=row.get("source"))
+            latencies.append((time.perf_counter() - started) * 1000)
             results.append(r)
             if args.details:
                 print(f"{row['label']} {r.verdict:6} {r.risk:.2f} {r.technique or '-':22} {row['text'][:70]!r}", file=sys.stderr)
-    print(json.dumps(summarize([int(r["label"]) for r in rows], results, args.target, args.confidence), indent=2))
+    report = summarize([int(r["label"]) for r in rows], results, args.target, args.confidence)
+    report["operations"] = operations(results, latencies)
+    if args.by_category:
+        report["by_category"] = by_category(rows, results)
+    if args.calibrate:
+        report["calibration"] = calibration_report(rows, results, args.target, args.confidence)
+    print(json.dumps(report, indent=2))
     return 0
 
 
